@@ -444,3 +444,114 @@ fn keywords() {
         assert_eq!(lexer.next_token().expect("Expected EOF token").kind, EOF);
     }
 }
+
+#[test]
+fn string_swar_chunk_boundaries_and_specials() {
+    for len in [0usize, 1, 6, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33] {
+        let src = format!("\"{}\"", "a".repeat(len));
+        let mut lexer = Lexer::from_str(&src);
+        let tok = lexer.next_token().expect("string token");
+        assert_eq!(tok.kind, JsonSyntaxKind::JSON_STRING_LITERAL);
+        assert_eq!(tok.range.len(), TextSize::from((len + 2) as u32));
+        assert!(lexer.finish().is_empty());
+    }
+
+    for lane in 0usize..16 {
+        let prefix = "x".repeat(lane);
+        let escaped = format!("\"{prefix}\\\"tail0123456789\"");
+        let mut lexer = Lexer::from_str(&escaped);
+        let tok = lexer.next_token().expect("escaped string");
+        assert_eq!(tok.kind, JsonSyntaxKind::JSON_STRING_LITERAL);
+        assert_eq!(tok.range.len(), TextSize::from(escaped.len() as u32));
+        assert!(lexer.finish().is_empty());
+
+        for ctrl in [0x00u8, 0x09, 0x1f] {
+            let mut bad = format!("\"{prefix}");
+            bad.push(ctrl as char);
+            bad.push_str("suffix\"");
+            let mut lexer = Lexer::from_str(&bad);
+            let tok = lexer.next_token().expect("control char error");
+            assert_eq!(tok.kind, JsonSyntaxKind::ERROR_TOKEN);
+            assert_eq!(tok.range.len(), TextSize::from(bad.len() as u32));
+            assert_eq!(lexer.finish().len(), 1);
+        }
+    }
+
+    // Multibyte UTF-8 characters straddling 8-byte boundaries (2-, 3-, and 4-byte sequences).
+    for pad in 0usize..8 {
+        let utf8 = format!("\"{}é€\u{1D11E}end\"", "a".repeat(pad));
+        let mut lexer = Lexer::from_str(&utf8);
+        let tok = lexer.next_token().expect("utf8 string");
+        assert_eq!(tok.kind, JsonSyntaxKind::JSON_STRING_LITERAL);
+        assert_eq!(tok.range.len(), TextSize::from(utf8.len() as u32));
+        assert!(lexer.finish().is_empty());
+    }
+}
+
+#[test]
+fn number_fast_path_and_recovery_boundaries() {
+    for valid in ["0", "-0", "0.0", "-0.25", "1234567890", "1e0", "1E+10", "-3.14e-2"] {
+        let mut lexer = Lexer::from_str(valid);
+        let tok = lexer.next_token().expect("number");
+        assert_eq!(tok.kind, JsonSyntaxKind::JSON_NUMBER_LITERAL, "{valid}");
+        assert_eq!(tok.range.len(), TextSize::from(valid.len() as u32));
+        assert!(lexer.finish().is_empty(), "{valid}");
+    }
+
+    for invalid in ["00", "-01", "1.", "1.2.3", "1e", "1e+", "1e-", "1e2.3", "1e2e3", "-"] {
+        let mut lexer = Lexer::from_str(invalid);
+        let tok = lexer.next_token().expect("invalid number");
+        assert_eq!(tok.kind, JsonSyntaxKind::ERROR_TOKEN, "{invalid}");
+        assert_eq!(tok.range.len(), TextSize::from(invalid.len() as u32));
+        assert_eq!(lexer.finish().len(), 1, "{invalid}");
+    }
+}
+
+#[test]
+fn keyword_boundaries_and_unicode_continuation() {
+    assert_lex! {
+        "true1",
+        IDENT:5,
+        EOF:0
+    }
+    assert_lex! {
+        "false_",
+        IDENT:6,
+        EOF:0
+    }
+    assert_lex! {
+        "null$",
+        IDENT:5,
+        EOF:0
+    }
+    assert_lex! {
+        "trueé",
+        IDENT:6,
+        EOF:0
+    }
+    assert_lex! {
+        "true,",
+        TRUE_KW:4,
+        COMMA:1,
+        EOF:0
+    }
+    assert_lex! {
+        "false]",
+        FALSE_KW:5,
+        R_BRACK:1,
+        EOF:0
+    }
+    assert_lex! {
+        "null}",
+        NULL_KW:4,
+        R_CURLY:1,
+        EOF:0
+    }
+    // Any non-ASCII byte after a keyword falls back to the slow path and yields IDENT.
+    assert_lex! {
+        "true\u{00a0}",
+        IDENT:4,
+        ERROR_TOKEN:2,
+        EOF:0
+    }
+}

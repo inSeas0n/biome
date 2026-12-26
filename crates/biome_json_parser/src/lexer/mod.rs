@@ -134,6 +134,17 @@ impl<'src> Lexer<'src> {
     fn consume_whitespaces(&mut self) {
         self.assert_at_char_boundary();
 
+        let bytes = self.source.as_bytes();
+        while self.position < bytes.len() && matches!(bytes[self.position], b' ' | b'\t') {
+            self.position += 1;
+        }
+        if !bytes
+            .get(self.position)
+            .is_some_and(|&b| !matches!(b, b'\r' | b'\n') && lookup_byte(b) == WHS)
+        {
+            return;
+        }
+
         while let Some(byte) = self.current_byte() {
             let dispatch = lookup_byte(byte);
 
@@ -336,7 +347,9 @@ impl<'src> Lexer<'src> {
             WHS => self.consume_newline_or_whitespaces(),
             QOT => self.lex_string_literal(current),
             // GritQL metavariables always start with `$`.
-            DOL if self.is_metavariable_start() => self.consume_metavariable(GRIT_METAVARIABLE),
+            DOL if !self.metavariables.is_empty() && self.is_metavariable_start() => {
+                self.consume_metavariable(GRIT_METAVARIABLE)
+            }
             IDT | DOL => self.lex_identifier(current),
             COM => self.eat_byte(T![,]),
             MIN | DIG | ZER => self.lex_number(current),
@@ -386,6 +399,16 @@ impl<'src> Lexer<'src> {
     fn lex_number(&mut self, current: u8) -> JsonSyntaxKind {
         self.assert_at_char_boundary();
 
+        if let Some(end) = scan_valid_json_number(self.source.as_bytes(), self.position) {
+            self.position = end;
+            return JSON_NUMBER_LITERAL;
+        }
+
+        self.lex_number_slow(current)
+    }
+
+    #[cold]
+    fn lex_number_slow(&mut self, current: u8) -> JsonSyntaxKind {
         let start = self.text_position();
 
         if current == b'-' {
@@ -525,9 +548,25 @@ impl<'src> Lexer<'src> {
     fn lex_string_literal(&mut self, quote: u8) -> JsonSyntaxKind {
         // Handle invalid quotes
         self.assert_at_char_boundary();
+
+        if quote == b'"' {
+            let bytes = self.source.as_bytes();
+            let end = skip_plain_string_bytes(bytes, self.position + 1, b'"');
+            if bytes.get(end) == Some(&b'"') {
+                self.position = end + 1;
+                return JSON_STRING_LITERAL;
+            }
+            return self.lex_string_literal_slow(quote, end);
+        }
+
+        self.lex_string_literal_slow(quote, self.position + 1)
+    }
+
+    #[cold]
+    fn lex_string_literal_slow(&mut self, quote: u8, resume_pos: usize) -> JsonSyntaxKind {
         let start = self.text_position();
 
-        self.advance(1); // Skip over the quote
+        self.position = resume_pos;
         let mut state = match quote {
             b'\'' => LexStringState::InvalidQuote,
             _ => LexStringState::InString,
@@ -627,7 +666,10 @@ impl<'src> Lexer<'src> {
                     );
                     state = LexStringState::InvalidEscapeSequence;
                 }
-                _ => self.advance(1),
+                _ => {
+                    self.position =
+                        skip_plain_string_bytes(self.source.as_bytes(), self.position + 1, quote)
+                }
             }
         }
 
@@ -712,12 +754,27 @@ impl<'src> Lexer<'src> {
     fn lex_identifier(&mut self, first: u8) -> JsonSyntaxKind {
         self.assert_at_char_boundary();
 
+        let rest = &self.source.as_bytes()[self.position..];
+        let fast_kw = match first {
+            b't' if rest.starts_with(b"true") => Some((4, TRUE_KW)),
+            b'f' if rest.starts_with(b"false") => Some((5, FALSE_KW)),
+            b'n' if rest.starts_with(b"null") => Some((4, NULL_KW)),
+            _ => None,
+        };
+        if let Some((len, kind)) = fast_kw
+            && !rest
+                .get(len)
+                .is_some_and(|&b| matches!(lookup_byte(b), IDT | DOL | DIG | ZER | UNI))
+        {
+            self.position += len;
+            return kind;
+        }
+
         let mut keyword = KeywordMatcher::from_byte(first);
 
         self.advance_byte_or_char(first);
 
         while let Some(byte) = self.current_byte() {
-            self.current_char_unchecked();
             match lookup_byte(byte) {
                 IDT | DOL | DIG | ZER => {
                     keyword = keyword.next_character(byte);
@@ -841,6 +898,91 @@ impl Iterator for Lexer<'_> {
 }
 
 impl FusedIterator for Lexer<'_> {}
+
+/// Advances `pos` past plain JSON string bytes (`>= 0x20`, `!= quote`, `!= b'\\'`).
+/// Because all stop bytes are ASCII (`< 0x80`), the returned index stays on a UTF-8 boundary.
+#[inline]
+fn skip_plain_string_bytes(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const LO01: u64 = 0x0101_0101_0101_0101;
+    const SP20: u64 = 0x2020_2020_2020_2020;
+    const BSL_REP: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let quote_rep = u64::from(quote) * LO01;
+    let (chunks, remainder) = bytes[pos..].as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_le_bytes(chunk);
+        let lt_20 = w.wrapping_sub(SP20) & !w & HIGH;
+        let xq = w ^ quote_rep;
+        let eq_q = xq.wrapping_sub(LO01) & !xq & HIGH;
+        let xb = w ^ BSL_REP;
+        let eq_b = xb.wrapping_sub(LO01) & !xb & HIGH;
+        let mask = lt_20 | eq_q | eq_b;
+        if mask != 0 {
+            return pos + (mask.trailing_zeros() as usize >> 3);
+        }
+        pos += 8;
+    }
+
+    for &b in remainder {
+        if b < 0x20 || b == quote || b == b'\\' {
+            return pos;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+/// Fast path for valid RFC 8259 numbers; returns `None` on malformed input for cold recovery.
+#[inline]
+fn scan_valid_json_number(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    if bytes.get(pos) == Some(&b'-') {
+        pos += 1;
+    }
+    match *bytes.get(pos)? {
+        b'0' => {
+            pos += 1;
+            if bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+        }
+        b'1'..=b'9' => {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        if !bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        pos += 1;
+        if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+            pos += 1;
+        }
+        if !bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    if matches!(bytes.get(pos), Some(b'.' | b'e' | b'E')) {
+        return None;
+    }
+    Some(pos)
+}
 
 #[derive(Debug, Copy, Clone)]
 enum LexNumberState {
