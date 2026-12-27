@@ -490,7 +490,16 @@ fn string_swar_chunk_boundaries_and_specials() {
 
 #[test]
 fn number_fast_path_and_recovery_boundaries() {
-    for valid in ["0", "-0", "0.0", "-0.25", "1234567890", "1e0", "1E+10", "-3.14e-2"] {
+    for valid in [
+        "0",
+        "-0",
+        "0.0",
+        "-0.25",
+        "1234567890",
+        "1e0",
+        "1E+10",
+        "-3.14e-2",
+    ] {
         let mut lexer = Lexer::from_str(valid);
         let tok = lexer.next_token().expect("number");
         assert_eq!(tok.kind, JsonSyntaxKind::JSON_NUMBER_LITERAL, "{valid}");
@@ -498,7 +507,9 @@ fn number_fast_path_and_recovery_boundaries() {
         assert!(lexer.finish().is_empty(), "{valid}");
     }
 
-    for invalid in ["00", "-01", "1.", "1.2.3", "1e", "1e+", "1e-", "1e2.3", "1e2e3", "-"] {
+    for invalid in [
+        "00", "-01", "1.", "1.2.3", "1e", "1e+", "1e-", "1e2.3", "1e2e3", "-",
+    ] {
         let mut lexer = Lexer::from_str(invalid);
         let tok = lexer.next_token().expect("invalid number");
         assert_eq!(tok.kind, JsonSyntaxKind::ERROR_TOKEN, "{invalid}");
